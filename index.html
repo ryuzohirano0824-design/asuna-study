@@ -20,5 +20,141 @@
 </head>
 <body>
 <iframe id="app" src="https://script.google.com/macros/s/AKfycbyoDlbnFXKyEW8mduL33QpYrK0zU1TzcmOjMjZCojOKZQJy1CLsK8Tu9bnHRyqxfRk/exec" allow="clipboard-write" title="あすなの勉強"></iframe>
+
+<style>
+body{display:grid;grid-template-rows:auto minmax(0,1fr);padding-top:env(safe-area-inset-top);box-sizing:border-box}
+#app{position:static;inset:auto;padding-top:0;grid-row:2;min-height:0}
+#push-panel{grid-row:1;display:flex;align-items:center;gap:.65rem;justify-content:center;padding:.5rem max(12px,env(safe-area-inset-left));background:#fff6d8;color:#4d3908;font:14px system-ui,sans-serif}
+#push-panel[hidden]{display:none}
+#push-button{border:1px solid #80612c;border-radius:.65rem;background:#fffdf6;color:inherit;min-height:36px;padding:.28rem .72rem;font:inherit;white-space:nowrap}
+#push-button:disabled{opacity:.55}
+</style>
+<section id="push-panel" aria-label="勉強記録の通知" hidden>
+ <button id="push-button" type="button" disabled>通知を受け取る</button>
+ <span id="push-status" role="status"></span>
+</section>
+<script>
+(() => {
+  const appOrigin = 'https://n-fozuuebk7w3xvy7g725w3lhsqq6mk7y535cqyna-0lu-script.googleusercontent.com';
+  const panel = document.getElementById('push-panel');
+  const button = document.getElementById('push-button');
+  const status = document.getElementById('push-status');
+  let child = null;
+  let subscription = null;
+  let registration = null;
+  let publicKey = null;
+  let enabled = false;
+  let timer;
+  let generation = 0;
+
+  function post(type, fields) {
+    child.postMessage(Object.assign({ studyPush: 1, type }, fields), appOrigin);
+  }
+  function paint(isEnabled, message) {
+    enabled = isEnabled;
+    button.textContent = enabled ? '通知を停止' : '通知を受け取る';
+    status.textContent = message || (enabled ? 'この端末で通知を受け取ります' : 'あすなが記録すると通知します');
+    button.disabled = !registration || (!enabled && Notification.permission === 'denied');
+  }
+  function wait(message) {
+    clearTimeout(timer);
+    button.disabled = true;
+    status.textContent = message;
+    timer = setTimeout(() => paint(enabled, '時間がかかっています。もう一度お試しください'), 15000);
+  }
+  function decodeKey(key) {
+    return Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - key.length % 4) % 4)), char => char.charCodeAt(0));
+  }
+  async function initialize(data) {
+    const current = ++generation;
+    panel.hidden = false;
+    registration = null;
+    subscription = null;
+    enabled = false;
+    button.textContent = '通知を受け取る';
+    button.disabled = true;
+    const iOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (iOS && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches) {
+      status.textContent = 'ホーム画面に追加し、アイコンから開いてください';
+      return;
+    }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      status.textContent = 'このブラウザでは通知を利用できません';
+      return;
+    }
+    status.textContent = '通知設定を確認しています…';
+    let setupTimeout;
+    try {
+      publicKey = decodeKey(data.publicKey);
+      await navigator.serviceWorker.register('./sw.js');
+      const ready = await Promise.race([navigator.serviceWorker.ready, new Promise((_, reject) => {
+        setupTimeout = setTimeout(() => reject(new Error('通知を準備できませんでした')), 10000);
+      })]);
+      const existing = await ready.pushManager.getSubscription();
+      if (current !== generation) return;
+      registration = ready;
+      subscription = existing;
+      if (!existing) {
+        paint(false, Notification.permission === 'denied' ? '端末の設定で通知を許可してください' : '');
+        return;
+      }
+      wait('この端末の登録を確認しています…');
+      post('device', { endpoint: existing.endpoint });
+    } catch (_) {
+      if (current === generation) status.textContent = '通知を準備できませんでした。開き直してください';
+    } finally { clearTimeout(setupTimeout); }
+  }
+  window.addEventListener('message', async event => {
+    const data = event.data;
+    if (event.origin !== appOrigin || !data || data.studyPush !== 1 || !event.source) return;
+    if (child && event.source !== child) return;
+    if (data.type === 'hide') {
+      generation++;
+      clearTimeout(timer);
+      child = null;
+      panel.hidden = true;
+      return;
+    }
+    if (data.type === 'config' && typeof data.publicKey === 'string') {
+      child = event.source;
+      clearTimeout(timer);
+      await initialize(data);
+      return;
+    }
+    if (event.source !== child) return;
+    if (data.type === 'status' || data.type === 'saved') {
+      clearTimeout(timer);
+      if (data.type === 'saved' && !data.enabled && subscription) {
+        const stopped = subscription;
+        subscription = null;
+        stopped.unsubscribe().catch(() => {});
+        paint(false, 'この端末への通知を停止しました');
+      } else {
+        paint(Boolean(data.enabled), !data.enabled && Notification.permission === 'denied' ? '端末の設定で通知を許可してください' : '');
+      }
+    } else if (data.type === 'statusError' || data.type === 'saveError') {
+      clearTimeout(timer);
+      paint(enabled, data.message || '通知設定を確認できませんでした');
+    }
+  });
+  button.addEventListener('click', async () => {
+    const current = generation;
+    const turnOn = !enabled;
+    button.disabled = true;
+    status.textContent = turnOn ? '通知を登録しています…' : '通知を停止しています…';
+    try {
+      // Start subscribe directly from the button click to preserve the user gesture on iOS.
+      if (turnOn && !subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicKey });
+      if (current !== generation) return;
+      const endpoint = subscription.endpoint;
+      wait(turnOn ? '通知を登録しています…' : '通知を停止しています…');
+      post('set', { endpoint, enabled: turnOn });
+    } catch (_) {
+      if (current === generation) paint(enabled, Notification.permission === 'denied' ? '端末の設定で通知を許可してください' : '通知設定を保存できませんでした');
+    }
+  });
+})();
+</script>
+
 </body>
 </html>
